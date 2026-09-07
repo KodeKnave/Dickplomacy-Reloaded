@@ -35,6 +35,13 @@ process_hero_ai_scripts = [
             (party_slot_eq, ":ai_object", slot_center_is_besieged_by, -1),
             (store_distance_to_party_from_party, ":distance", ":party_no", ":ai_object"),
             (lt, ":distance", 3),
+            ## spec 5 step 2: AI power check (6:1 + center<750), same as npc_decision_checklist_party_ai.py
+            (party_get_slot, ":party_cached_strength", ":party_no", slot_party_cached_strength),
+            (party_get_slot, ":center_cached_strength", ":ai_object", slot_party_cached_strength),
+            (val_mul, ":center_cached_strength", 3),
+            (val_mul, ":center_cached_strength", 2),
+            (lt, ":center_cached_strength", ":party_cached_strength"),
+            (lt, ":center_cached_strength", 750),
             (try_begin),
               (party_slot_eq, ":party_no", slot_party_ai_state, spai_accompanying_army),
               (party_get_slot, ":commander_party", ":party_no", slot_party_ai_object),
