@@ -1518,6 +1518,9 @@ hero_escape_after_defeat_chance = 70
 
 raid_distance = 4
 
+## spec 1: siege food consumption modifiers (added at end of numeric constants block)
+siege_blockade_multiplier = 150   # 1.5x food consumption when slot_center_blockaded == 1 (100 = no change)
+
 surnames_begin = "str_surname_1"
 surnames_end = "str_surnames_end"
 names_begin = "str_name_1"
@@ -2184,6 +2187,9 @@ slot_upkeep = 461
 slot_assets = 462
 slot_debt = 463
 slot_deadline = 464
+
+## spec 1: siege-related center slots (added at end for save-compat)
+slot_center_blockaded = 465       # 0/1, set by circunvalation/port block, multiplier on food consumption
 
 dplmc_spt_spouse                              = 19
 dplmc_spt_gift_caravan                        = 21

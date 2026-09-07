@@ -71,6 +71,12 @@ center_get_food_consumption_scripts = [
          (val_div, ":food_consumption", 125),
       (try_end),
       ##diplomacy+
+      ## spec 1 step 1: apply blockade multiplier (1.5x if circumvalation is in effect)
+      (try_begin),
+        (party_slot_eq, ":center_no", slot_center_blockaded, 1),
+        (val_mul, ":food_consumption", siege_blockade_multiplier),
+        (val_div, ":food_consumption", 100),
+      (try_end),
       (assign, reg0, ":food_consumption"),
   ])
 ]
