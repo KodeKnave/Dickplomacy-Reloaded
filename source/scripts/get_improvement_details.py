@@ -46,6 +46,24 @@ get_improvement_details_scripts = [
        (str_store_string, s0, "@Prison Tower"),
        (str_store_string, s1, "@A prison tower reduces the chance of captives held here running away successfully."),
        (assign, reg0, 7000),
+     (else_try),
+       ## spec 2: defender ammo upgrade (consumed after a siege battle)
+       (eq, ":improvement_no", slot_center_has_armeria),
+       (str_store_string, s0, "@Armeria"),
+       (str_store_string, s1, "@Triples the defender's ammunition stockpile during siege battles. Consumed after the battle resolves."),
+       (assign, reg0, siege_armeria_cost),
+     (else_try),
+       ## spec 2: food storehouse upgrade (permanent structure, weekly maintenance)
+       (eq, ":improvement_no", slot_center_has_almacen_provisiones),
+       (str_store_string, s0, "@Almacen de Provisiones"),
+       (str_store_string, s1, "@Increases the food supply at the start of a siege. Requires weekly denar maintenance to stay active."),
+       (assign, reg0, siege_almacen_provisiones_cost),
+     (else_try),
+       ## spec 2: fortification upgrade (always-active damage bonus)
+       (eq, ":improvement_no", slot_center_has_defensas),
+       (str_store_string, s0, "@Defensas Reforzadas"),
+       (str_store_string, s1, "@Improves defender effectiveness during wall defense. Always active once built."),
+       (assign, reg0, siege_defensas_cost),
      (try_end),
      ])
 ]

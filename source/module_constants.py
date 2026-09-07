@@ -1521,6 +1521,14 @@ raid_distance = 4
 ## spec 1: siege food consumption modifiers (added at end of numeric constants block)
 siege_blockade_multiplier = 150   # 1.5x food consumption when slot_center_blockaded == 1 (100 = no change)
 
+## spec 2: siege defender upgrade costs (base; engineer skill multiplies per mnu_center_improve.py)
+siege_armeria_cost = 12000
+siege_almacen_provisiones_cost = 8000
+siege_defensas_cost = 15000
+siege_armeria_build_days = 10
+siege_almacen_provisiones_build_days = 7
+siege_defensas_build_days = 12
+
 surnames_begin = "str_surname_1"
 surnames_end = "str_surnames_end"
 names_begin = "str_name_1"
@@ -2190,6 +2198,11 @@ slot_deadline = 464
 
 ## spec 1: siege-related center slots (added at end for save-compat)
 slot_center_blockaded = 465       # 0/1, set by circunvalation/port block, multiplier on food consumption
+
+## spec 2: siege defender upgrade slots (added at end for save-compat)
+slot_center_has_armeria = 466          # 0/1, defender ammo stockpile, consumed after a siege battle
+slot_center_has_almacen_provisiones = 467   # 0/1, extra food storehouse, conditional on weekly maintenance
+slot_center_has_defensas = 468         # 0/1, +X% defender damage in wall mission, always-active
 
 dplmc_spt_spouse                              = 19
 dplmc_spt_gift_caravan                        = 21
