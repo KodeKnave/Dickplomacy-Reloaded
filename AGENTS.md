@@ -1,8 +1,5 @@
 # Project Rules
 
-- Ask before changing ANYTHING. No guessing, no assumptions.
-- User is in charge — they say what to do and how.
-- If a request is ambiguous, ask for clarification before acting.
 - NEVER run `git checkout`, `git revert`, `git reset`, `git clean` or any destructive/history-rewriting git command without explicit user authorization. Ask first.
 - ALWAYS compile (`compile.bat`) after ANY code change. No exceptions.
 
@@ -49,3 +46,60 @@ After moving dplmc slots to 166–171, a **second** collision surfaced: `set_cus
 **Lesson for future slot moves:** when picking new positions for troop slots in this module, run `grep -n "slot_.*_begin\s*=\|slot_.*_end\s*=" source/module_constants.py` and check that the new positions don't fall inside any `*_begin .. *_end` range. Common offenders: `slot_troop_armor_slots_begin..slot_troop_helm_slots_end` (159–176, custom armor), `slot_troop_presentation_slot_*` ranges, any `dplmc_slot_*_begin..dplmc_slot_*_end` range from the diplomacy module.
 
 **Lesson for hero list iterations:** when iterating `p_main_party` companion stacks, always start from `i_stack = 1`, not `0`. The player is always at stack 0; including it in the clickable list will silently overwrite any `$temp` the user just configured. The original Dickplomacy Reloaded2 used `1, :num_stacks` — the fork had been changed to `0, :num_stacks` at some point, which caused confusing "reset" symptoms whenever the user clicked the wrong row.
+
+## Companion horse-loss cascade (2026-10-04, user-reported)
+
+User report: "My heroes don't have horse for the moment, they are in group cavalry, but if I join a battle, heroes I see is on group 4, group 3 is cavalry. I need manual every time to charge them because they just follow me."
+
+This is a **three-stage cascade** — fixing any one in isolation will not fix the user-visible symptom:
+
+1. **`scripts/dplmc_auto_loot_troop.py`** (lines ~117-135) deletes the troop's `ek_horse` when `:upg_horses != 0` and the loot pool doesn't contain a strictly-better horse. The troop's `ek_horse` ends up `-1`.
+
+2. **`scripts/agent_fix_division.py`** (lines 28-29) skips the entire re-division block for agents on the player's team when the player is alive:
+   ```
+   (this_or_next | main_hero_fallen),
+   (neq, ":team", ":player_team"),
+   ```
+   So player companions keep whatever division the engine spawned them with — based on troop class, **not** current horse status.
+
+3. Formation UI (`prsnt_battle.py`) reads the troop's class via `troop_is_guarantee_horse` and shows the companion in the cavalry group (`group 3`). But the agent at battle start has `ek_horse = -1`, so the engine places them in the infantry spawn point and assigns infantry AI behaviour. The user sees group 3 in the UI but the agent behaves as infantry (group 4).
+
+**Root cause to fix: stage 1.** Fix `dplmc_auto_loot_troop` to keep `:ek_horse` if the pool has no strictly-better replacement (capture original score before deletion, baseline `:best_horse_val`). Once stages 1 and 2 are no longer producing horse-less companions, the cascade breaks on its own.
+## Presentations — margins are user-requested, not default (2026-09-08)
+
+This is not CSS or a web page. NEVER add default margins/padding to a presentation. The parchment `mesh_hud`/`hud.dds 1024` frame is the border — content at `X 0`/`Y 0` is already inside. Only add a margin when the user explicitly requests it (e.g. "X20→X680 Y0→Y800"). When defining a grid, store `X_MIN/X_MAX/Y_MIN/Y_MAX` from the user, not from `280,80,700,580` or `700×580` assumptions. Go to the limit the user gave first, then refine -20, never increment +10 to the border.
+
+## `tf_scrollable` Y chain: end at Y=0, not negative (2026-10-20, Main Settings single-col rewrite)
+
+**Symptom:** in `prsnt_camp_hub.py` Main Settings panel (index 12), the bottom items (Battle, Companions) don't render even though the engine compiles clean. The container is `tf_scrollable` with `s0` (empty text), area 690x590. Children rendered with the standard `val_sub, ":cur_y", N` pattern.
+
+**Root cause:** the Warband engine's `tf_scrollable` / `tf_scrollable_style_2` does NOT scroll content rendered at negative Y. The Y chain in `source/scripts/settings_content_ui.py` started at `cur_y = 700` and the last item landed at Y=-490. The engine just clipped everything below Y=0 silently.
+
+**The fix:** follow the XGM real pattern at `modmerger/mods/xgm_mod_options/xgm_mod_options_presentations.py:72-76`:
+1. Before adding children, calculate `total_height = sum of all rows + headers` (here: 1225u for 22 items + 5 headers)
+2. If `total_height < pane_height`, clamp to `pane_height - item_height/2` (so short panels fill the visible area)
+3. Set `cur_y = total_height` � **NOT** a hardcoded high number like 700
+4. The last item lands at exactly Y=0 (or Y > 0 if clamped)
+5. Container `area_size_y` stays at 590; scroll range is `total_height - area_size_y` automatically
+
+**Things that LOOK like fixes but DO NOT work** (verified this session):
+- `tf_scrollable` ? `tf_scrollable_style_2` swap: no effect on scroll range
+- `s0` (empty) ? `str_empty_string` swap (`"str_empty_string"` is `" "` per `module_strings.py:7`): no effect
+- Increasing `area_size_y` from 590 to 1280: content above Y=area_size_y is still cut off
+- Adding a `mesh_white_plane` "scroll anchor" at negative Y: internet myth � those lines are **commented out** in the actual XGM source (`xgm_mod_options_presentations.py:110, 128, 146`)
+
+**Debug checklist when scroll doesn't show items** (in order of likelihood):
+1. Confirm `cur_y` lands at exactly Y=0 for the last item (not negative)
+2. If multiple items missing, check they aren't clipped by the container's `area_size_y` � `overlay_set_area_size` defines the visible window
+3. If using `tf_scrollable_style_2`, confirm `area_size_y >= total_height` or the bottom rows will be clipped regardless of scroll
+4. Working panels to compare: `prsnt_equip_npcs.py:258-260`, `prsnt_manage_inventory.py:135-137`. Both compute `cur_posy` from item count, not hardcoded.
+
+**Applied in:** `source/scripts/settings_content_ui.py` (Main Settings, single-col rewrite). `cur_y = 1225` covers 22 items + 5 headers; container `area_size_y = 590` gives 635u of scroll range.
+
+## Debugging stalled fixes
+
+After two consecutive attempts that do not produce a verified fix, do not ask the user to repeat the same manual test. Add targeted debug logging at the failing boundary and an automated regression test for the expected code path. Run the test and required build, inspect generated output, and only then ask for another user-side test. Keep useful regression tests and diagnostics in the repository; remove temporary noisy logging once the failure is understood unless it remains useful to maintainers.
+
+## Stateful runtime debugging
+
+For runtime failures involving triggers, callbacks, save data, or performance, trace the complete path and the state controlling each gate before editing. Verify the deciding runtime value, distinguish setup messages from the final user-visible result, change one causal variable per trial, and measure correctness separately from recurring cost. See [docs/updates/optimizations/kct-native-load-marker-retrospective.md](docs/updates/optimizations/kct-native-load-marker-retrospective.md) for a reusable investigation process and a concrete KCT example.
