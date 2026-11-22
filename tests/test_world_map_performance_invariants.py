@@ -17,7 +17,7 @@ Run with:  python -m pytest tests/test_world_map_performance_invariants.py -v
 """
 from __future__ import annotations
 
-import re
+import ast
 from pathlib import Path
 
 import pytest
@@ -35,20 +35,108 @@ def _iter_python_files(directory: Path) -> list[Path]:
     return sorted(p for p in directory.glob("*.py") if p.is_file())
 
 
-# Map: trigger file -> (interval_in_hours, loop_range_regex).
-# We bias loop detection toward the largest ranges known to be slow:
-#   active_npcs_begin..end     (~200-300 iterations)
-#   towns_begin..end           (~60 iterations)
-#   villages_begin..end        (~80 iterations)
-#   centers_begin..end         (~140 iterations)
-#   kingdoms_begin..end        (~8 iterations, ignore)
-LARGE_RANGE_OPENERS = re.compile(
-    r"\(try_for_range,\s*\"?:(\w+)\"?,\s*"
-    r"(active_npcs_begin|active_npcs_end|towns_begin|towns_end|"
-    r"villages_begin|villages_end|centers_begin|centers_end|"
-    r"lords_begin|lords_end|companions_begin|companions_end)",
-    re.IGNORECASE,
+def _operation_name(operation: ast.AST) -> str | None:
+    """Return the operation name from one module-system operation tuple."""
+    if not isinstance(operation, (ast.Tuple, ast.List)) or not operation.elts:
+        return None
+    return ast.unparse(operation.elts[0])
+
+
+def _operation_lists(path: Path, *, simple: bool) -> list[tuple[float | None, list[ast.AST]]]:
+    """Read each trigger's operation lists, excluding comments by using the AST.
+
+    Module-system files are Python syntax. Parsing their top-level trigger lists
+    keeps unrelated triggers and commented-out examples out of each analysis.
+    Simple triggers store operations in tuple item 1; manual triggers store
+    conditions/actions in their final list items.
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    result: list[tuple[float | None, list[ast.AST]]] = []
+    suffix = "simple_triggers" if simple else "triggers"
+
+    def direct_ops(node: ast.AST) -> bool:
+        return isinstance(node, (ast.List, ast.Tuple)) and any(
+            _operation_name(child) is not None for child in node.elts
+        )
+
+    for statement in tree.body:
+        if not isinstance(statement, ast.Assign):
+            continue
+        if not any(
+            isinstance(target, ast.Name) and target.id.endswith(suffix)
+            for target in statement.targets
+        ):
+            continue
+        if not isinstance(statement.value, (ast.List, ast.Tuple)):
+            continue
+        for trigger in statement.value.elts:
+            if not isinstance(trigger, ast.Tuple):
+                continue
+            fields = trigger.elts
+            frequency = None
+            if simple and fields and isinstance(fields[0], ast.Constant):
+                value = fields[0].value
+                frequency = float(value) if isinstance(value, (int, float)) else None
+            # In manual trigger tuples, the interval is field 2. It may be a
+            # symbolic expression, in which case it is intentionally unknown.
+            elif not simple and len(fields) > 2 and isinstance(fields[2], ast.Constant):
+                value = fields[2].value
+                frequency = float(value) if isinstance(value, (int, float)) else None
+
+            candidates = fields[1:2] if simple else fields[-2:]
+            for candidate in candidates:
+                if direct_ops(candidate):
+                    result.append((frequency, list(candidate.elts)))
+    return result
+
+
+LARGE_RANGE_PREFIXES = (
+    "active_npcs", "towns", "villages", "centers", "lords",
+    "companions", "heroes", "parties", "factions",
 )
+
+
+def _large_range_loop(op: ast.AST) -> tuple[str, str, str] | None:
+    if _operation_name(op) != "try_for_range" or not isinstance(op, ast.Tuple) or len(op.elts) < 4:
+        return None
+    var, lo, hi = (ast.unparse(part) for part in op.elts[1:4])
+    if (lo + hi).lower().startswith(LARGE_RANGE_PREFIXES):
+        return var, lo, hi
+    return None
+
+
+def _large_loop_spans(operations: list[ast.AST]) -> list[tuple[int, int, str]]:
+    """Return matched large-loop spans using the try-block stack.
+
+    Every `try_end` closes the most recent `try_*` opener, including nested
+    try_begin/try_for_* blocks. This avoids the old fixed-character window,
+    which incorrectly treated sequential loops as nested.
+    """
+    stack: list[tuple[str, int]] = []
+    spans: list[tuple[int, int, str]] = []
+    for index, operation in enumerate(operations):
+        name = _operation_name(operation)
+        if name and name.startswith("try_") and name != "try_end":
+            large = _large_range_loop(operation)
+            stack.append(("large:" + large[0] if large else "other", index))
+        elif name == "try_end" and stack:
+            opener, start = stack.pop()
+            if opener.startswith("large:"):
+                spans.append((start, index, opener[6:]))
+    return spans
+
+
+HOT_TRIGGER_HOURS = 1.0
+
+
+def _is_hot(frequency: float | None) -> bool:
+    """Limit recurring world-map budgets to triggers firing hourly or faster.
+
+    Daily migration/repair triggers are intentionally outside this hot-path
+    budget: their aggregate source size is not the work performed by a
+    frequently recurring trigger, and their branches often have version gates.
+    """
+    return frequency is not None and 0 <= frequency <= HOT_TRIGGER_HOURS
 
 
 # ---------------------------------------------------------------------------
@@ -65,52 +153,21 @@ def test_no_nested_loops_over_large_ranges_in_simple_triggers():
     trigger fire. With a trigger interval of 1 hour, that's 960000
     operations/day. Symptom: visible frame drops while on the world map.
 
-    The rule is: if you find two `try_for_range` blocks in the same file,
-    the inner one must use a SMALL range (party slots, item slots, etc.)
-    — not a large range like active_npcs.
+    Only recurring triggers (hourly or faster) are checked. The source is
+    parsed as trigger operation lists, so comments and adjacent triggers do
+    not count. A loop is nested only when its matching `try_end` encloses the
+    other loop's matching `try_end`.
     """
     offenders: list[tuple[str, str, str]] = []  # (file, outer_var, inner_var)
     for path in _iter_python_files(SIMPLE_TRIGGERS_DIR):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        # Find all try_for_range lines.
-        for_range_iter = list(
-            re.finditer(
-                r"\(try_for_range,\s*\"?:(\w+)\"?,\s*(\w+),\s*(\w+)\)",
-                text,
-            )
-        )
-        # Build ranges of each try_for_range in the file.
-        ranges = []
-        for m in for_range_iter:
-            var, lo, hi = m.group(1), m.group(2), m.group(3)
-            # Heuristic: classify as large if `lo` or `hi` matches a known
-            # big-range constant. We check both, since the convention is
-            # `try_for_range, ":x", BIG_BEGIN, BIG_END`.
-            is_large = bool(
-                re.search(
-                    r"^(active_npcs|towns|villages|centers|lords|companions|"
-                    r"heroes|parties|factions)",
-                    lo + hi,
-                    re.IGNORECASE,
-                )
-            )
-            ranges.append((m.start(), m.end(), var, lo, hi, is_large))
-        # For each pair (outer, inner) where outer.end < inner.start AND
-        # both are large, flag.
-        for i, outer in enumerate(ranges):
-            outer_start, outer_end, outer_var, outer_lo, outer_hi, outer_large = outer
-            if not outer_large:
+        for frequency, operations in _operation_lists(path, simple=True):
+            if not _is_hot(frequency):
                 continue
-            for inner in ranges[i + 1 :]:
-                in_start, in_end, in_var, in_lo, in_hi, in_large = inner
-                if not in_large:
-                    continue
-                # Make sure the inner loop is truly nested (within the
-                # outer body's extent, which we approximate as 1500 chars).
-                if outer_end <= in_start <= outer_end + 1500:
-                    offenders.append(
-                        (str(path.relative_to(REPO_ROOT)), outer_var, in_var)
-                    )
+            spans = _large_loop_spans(operations)
+            for i, (outer_start, outer_end, outer_var) in enumerate(spans):
+                for inner_start, inner_end, inner_var in spans[i + 1 :]:
+                    if outer_start < inner_start < inner_end < outer_end:
+                        offenders.append((str(path.relative_to(REPO_ROOT)), outer_var, inner_var))
 
     assert not offenders, (
         "Nested try_for_range over LARGE ranges detected (O(n²) hot path):\n"
@@ -132,9 +189,9 @@ def test_no_nested_loops_over_large_ranges_in_simple_triggers():
 
 @pytest.mark.performance
 def test_simple_trigger_loop_budget_per_file():
-    """A simple_trigger file should not contain more than 6 try_for_range
-    blocks over large ranges in its body. More than that and a single
-    trigger fire becomes expensive.
+    """A frequently recurring simple_trigger should not contain more than 6
+    large-range loops. The budget is per trigger because unrelated triggers
+    in one file do not execute in the same firing.
 
     This is a configurable threshold. Bump it if you legitimately add more
     loops; the goal is to make a refactor that quietly doubles loop count
@@ -143,22 +200,12 @@ def test_simple_trigger_loop_budget_per_file():
     THRESHOLD = 6
     offenders: list[tuple[str, int]] = []
     for path in _iter_python_files(SIMPLE_TRIGGERS_DIR):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        large_loops = 0
-        for m in re.finditer(
-            r"\(try_for_range,\s*\"?:(\w+)\"?,\s*(\w+),\s*(\w+)\)",
-            text,
-        ):
-            lo, hi = m.group(2), m.group(3)
-            if re.search(
-                r"^(active_npcs|towns|villages|centers|lords|companions|"
-                r"heroes|parties|factions)",
-                lo + hi,
-                re.IGNORECASE,
-            ):
-                large_loops += 1
-        if large_loops > THRESHOLD:
-            offenders.append((str(path.relative_to(REPO_ROOT)), large_loops))
+        for frequency, operations in _operation_lists(path, simple=True):
+            if not _is_hot(frequency):
+                continue
+            large_loops = sum(_large_range_loop(op) is not None for op in operations)
+            if large_loops > THRESHOLD:
+                offenders.append((str(path.relative_to(REPO_ROOT)), large_loops))
 
     assert not offenders, (
         f"Simple triggers exceeding the {THRESHOLD}-large-loop budget:\n"
@@ -173,11 +220,6 @@ def test_simple_trigger_loop_budget_per_file():
 # ---------------------------------------------------------------------------
 
 
-CALL_SCRIPT_RE = re.compile(
-    r"\(call_script,\s*\"script_(\w+)\","
-)
-
-
 @pytest.mark.performance
 def test_simple_trigger_call_script_budget_per_file():
     """A simple_trigger should not call more than 10 distinct scripts.
@@ -190,13 +232,21 @@ def test_simple_trigger_call_script_budget_per_file():
     THRESHOLD = 10
     offenders: list[tuple[str, int, list[str]]] = []
     for path in _iter_python_files(SIMPLE_TRIGGERS_DIR):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        calls = CALL_SCRIPT_RE.findall(text)
-        unique_calls = sorted(set(calls))
-        if len(unique_calls) > THRESHOLD:
-            offenders.append(
-                (str(path.relative_to(REPO_ROOT)), len(unique_calls), unique_calls)
-            )
+        for frequency, operations in _operation_lists(path, simple=True):
+            if not _is_hot(frequency):
+                continue
+            calls = {
+                ast.unparse(op.elts[1]).removeprefix('"script_').removesuffix('"')
+                for op in operations
+                if _operation_name(op) == "call_script"
+                and isinstance(op, ast.Tuple) and len(op.elts) > 1
+                and isinstance(op.elts[1], ast.Constant)
+                and isinstance(op.elts[1].value, str)
+                and op.elts[1].value.startswith("script_")
+            }
+            unique_calls = sorted(calls)
+            if len(unique_calls) > THRESHOLD:
+                offenders.append((str(path.relative_to(REPO_ROOT)), len(unique_calls), unique_calls))
 
     assert not offenders, (
         f"Simple triggers exceeding the {THRESHOLD}-call_script budget:\n"
@@ -212,7 +262,9 @@ def test_simple_trigger_call_script_budget_per_file():
 # ---------------------------------------------------------------------------
 
 
-STORE_RANDOM_RE = re.compile(r"\(store_random(?:_in_range)?,")
+def _is_random_operation(operation: ast.AST) -> bool:
+    name = _operation_name(operation)
+    return name in {"store_random", "store_random_in_range"}
 
 
 @pytest.mark.performance
@@ -226,10 +278,12 @@ def test_simple_trigger_store_random_budget():
     THRESHOLD = 8
     offenders: list[tuple[str, int]] = []
     for path in _iter_python_files(SIMPLE_TRIGGERS_DIR):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        n = len(STORE_RANDOM_RE.findall(text))
-        if n > THRESHOLD:
-            offenders.append((str(path.relative_to(REPO_ROOT)), n))
+        for frequency, operations in _operation_lists(path, simple=True):
+            if not _is_hot(frequency):
+                continue
+            n = sum(_is_random_operation(op) for op in operations)
+            if n > THRESHOLD:
+                offenders.append((str(path.relative_to(REPO_ROOT)), n))
 
     assert not offenders, (
         f"Simple triggers with >{THRESHOLD} store_random ops:\n"
@@ -259,27 +313,13 @@ def test_no_store_random_in_range_within_large_loops_in_simple_triggers():
     """
     offenders: list[tuple[str, int]] = []
     for path in _iter_python_files(SIMPLE_TRIGGERS_DIR):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        # Find every large try_for_range and check whether a store_random
-        # appears within ~1500 chars after it (i.e. inside the loop body).
-        for m in re.finditer(
-            r"\(try_for_range,\s*\"?:(\w+)\"?,\s*(\w+),\s*(\w+)\)",
-            text,
-        ):
-            lo, hi = m.group(2), m.group(3)
-            if not re.search(
-                r"^(active_npcs|towns|villages|centers|lords|companions|"
-                r"heroes|parties|factions)",
-                lo + hi,
-                re.IGNORECASE,
-            ):
+        for frequency, operations in _operation_lists(path, simple=True):
+            if not _is_hot(frequency):
                 continue
-            body = text[m.end() : m.end() + 1500]
-            randoms = STORE_RANDOM_RE.findall(body)
-            if randoms:
-                offenders.append(
-                    (str(path.relative_to(REPO_ROOT)), len(randoms))
-                )
+            for start, end, _ in _large_loop_spans(operations):
+                randoms = sum(_is_random_operation(op) for op in operations[start + 1 : end])
+                if randoms:
+                    offenders.append((str(path.relative_to(REPO_ROOT)), randoms))
 
     assert not offenders, (
         "store_random inside large try_for_range loops (per-NPC random is "
@@ -309,35 +349,12 @@ def test_no_nested_large_loops_in_manual_triggers():
     """
     offenders: list[tuple[str, str, str]] = []
     for path in _iter_python_files(TRIGGERS_DIR):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        for_range_iter = list(
-            re.finditer(
-                r"\(try_for_range,\s*\"?:(\w+)\"?,\s*(\w+),\s*(\w+)\)",
-                text,
-            )
-        )
-        ranges = []
-        for m in for_range_iter:
-            var, lo, hi = m.group(1), m.group(2), m.group(3)
-            is_large = bool(
-                re.search(
-                    r"^(active_npcs|towns|villages|centers|lords|companions|"
-                    r"heroes|parties|factions)",
-                    lo + hi,
-                    re.IGNORECASE,
-                )
-            )
-            ranges.append((m.start(), m.end(), var, is_large))
-        for i, outer in enumerate(ranges):
-            if not outer[3]:
-                continue
-            for inner in ranges[i + 1 :]:
-                if not inner[3]:
-                    continue
-                if outer[1] <= inner[0] <= outer[1] + 1500:
-                    offenders.append(
-                        (str(path.relative_to(REPO_ROOT)), outer[2], inner[2])
-                    )
+        for frequency, operations in _operation_lists(path, simple=False):
+            spans = _large_loop_spans(operations)
+            for i, (outer_start, outer_end, outer_var) in enumerate(spans):
+                for inner_start, inner_end, inner_var in spans[i + 1 :]:
+                    if outer_start < inner_start < inner_end < outer_end:
+                        offenders.append((str(path.relative_to(REPO_ROOT)), outer_var, inner_var))
 
     assert not offenders, (
         "Nested large-range loops in manual triggers:\n"
