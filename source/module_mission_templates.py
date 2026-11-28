@@ -2468,6 +2468,27 @@ realistic_wounding = (ti_on_agent_hit, 0, 0, [], [
       (store_trigger_param, ":hit_bone", 4),
       (store_trigger_param, ":missile_item", 5),
 
+        # Blunt hits are intended to capture rather than kill. The hit trigger
+        # does not provide a weapon id for melee, so inspect the dealer's active
+        # weapon; missile_item identifies ranged hits.
+        (assign, ":weapon_item", ":missile_item"),
+        (try_begin),
+          (le, ":missile_item", -1),
+          (agent_get_wielded_item, ":weapon_item", ":dealer_agent_id", 0),
+        (try_end),
+        (assign, ":is_blunt_hit", 0),
+        (try_begin),
+          (ge, ":weapon_item", 0),
+          (item_get_swing_damage_type, ":damage_type", ":weapon_item"),
+          (eq, ":damage_type", blunt),
+          (assign, ":is_blunt_hit", 1),
+        (else_try),
+          (ge, ":weapon_item", 0),
+          (item_get_thrust_damage_type, ":damage_type", ":weapon_item"),
+          (eq, ":damage_type", blunt),
+          (assign, ":is_blunt_hit", 1),
+        (try_end),
+
       (get_player_agent_no, ":player_no"),
 
       (try_begin),
@@ -2489,6 +2510,11 @@ realistic_wounding = (ti_on_agent_hit, 0, 0, [], [
       (try_end),
 
       (agent_set_slot, ":inflicted_agent_id", slot_agent_last_damage, ":inflicted_damage"),
+      (try_begin),
+        (eq, ":is_blunt_hit", 1),
+        # Treat even a lethal blunt impact as a knockout in casualty handling.
+        (agent_set_slot, ":inflicted_agent_id", slot_agent_last_damage, 10),
+      (try_end),
   ])
 
   
