@@ -2,6 +2,8 @@
 
 ## Required workflow
 
+- Follow `COMMIT_CONVENTION.md` for every commit and create commits through `./tools/git-commit.ps1 commit ...`; this runs the repository commit-message hook.
+
 - Never run `git checkout`, `git revert`, `git reset`, or `git clean` without the user's explicit authorization.
 - After every source-code change, run `./compile-review.ps1` from the repository root. Do not claim success unless it prints `BUILD REVIEW: PASSED` and exits 0. If it fails, fix the cause and rerun it.
 - Run relevant pytest checks separately. Compilation, static tests, and in-game testing are different kinds of evidence; report each accurately.

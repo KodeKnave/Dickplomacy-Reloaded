@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+message_file=${1:?commit message file is required}
+first_line=$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$message_file" | sed -n '1p')
+
+# Keep Git-generated merge commits valid; all other commits use the allowlist below.
+if printf '%s\n' "$first_line" | grep -Eq '^Merge (branch|remote-tracking branch|pull request|[[:alnum:]_.-]+ into)'; then
+    exit 0
+fi
+
+if printf '%s\n' "$first_line" | grep -Eq '^(feat|fix|docs|test|refactor|perf|chore|build|ci|style|revert)(\([[:alnum:]./_-]+\))?!?: .+'; then
+    exit 0
+fi
+
+cat >&2 <<'EOF'
+ERROR: commit message does not follow this repository's Conventional Commits format.
+
+Use: type(scope): imperative summary
+Scope is optional. Allowed types: feat, fix, docs, test, refactor, perf,
+chore, build, ci, style, revert. Git-generated merge commits are allowed.
+
+Examples:
+  feat(siege): add defender upgrade slots
+  fix(battle): preserve blunt weapon casualty handling
+  docs: document siege branch status
+EOF
+exit 1
