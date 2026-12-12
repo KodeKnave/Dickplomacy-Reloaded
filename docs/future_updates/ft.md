@@ -25,6 +25,8 @@
 
 **Notes:** This check works in party screen talk (`member_talk`). For *camp* talk access, the camp dialogue has separate states (`camp_soldier_talk` for generic troops, `camp_lover_talk` for spouse) that don't include this option (see item 3 below).
 
+not implemented yet in ktc
+
 ---
 
 ### 2. Sparring with Spouse in Camp
